@@ -1,6 +1,7 @@
 import streamlit as st
 from io import BytesIO
 import re
+import unicodedata
 from PIL import Image
 from engine import SAMPLES, FIELDS, PROFILES, extract_image, get_ocr_languages, parse_label, ingredient_flags, score
 
@@ -84,56 +85,129 @@ labels={
     "fiber":tr("Dietary fibre","நார்ச்சத்து"),
     "protein":tr("Protein","புரதம்"),
 }
-def parse_extended_label(raw):
-    """Only unambiguous labelled rows. Multiple columns require manual selection."""
+def parse_extended_label(raw, column="auto", assume_units=False, evidence=False):
+    """Extract candidates from OCR rows, preserving ambiguity and source text.
+    A column is selected only by the user. Unitless suggestions require opt-in.
+    """
     result={k:None for k in DISPLAY_FIELDS}
     seen={k:[] for k in DISPLAY_FIELDS}
-    number=r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
-    unit=r"kilocalories?|kilojoules?|kcal|kJ|mg|g|மி\.கி\.?|கி\.?|கிராம்"
+    details={k:[] for k in DISPLAY_FIELDS}
+    number=r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?|\.\d+)"
+    unit=r"(?:kilocalories?|kilojoules?|k\s*cal|k\s*j|milligrams?|m\s*gs?|grams?|gms?|g|மி\.கி\.?|கி\.?|கிராம்)"
     def numeric(value):
         if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?",value):
             return float(value.replace(",",""))
         return float(value.replace(",","."))
     def canonical(value):
-        value=value.lower()
+        value=re.sub(r"\s+","",value.lower()).rstrip(".")
         if value in ("kcal","kilocalorie","kilocalories"): return "kcal"
         if value in ("kj","kilojoule","kilojoules"): return "kJ"
-        if value=="mg" or value.startswith("மி"): return "mg"
+        if value in ("mg","mgs","milligram","milligrams") or value.startswith("மி"): return "mg"
         return "g"
-    for line in raw.splitlines():
-        line=line.strip().replace("•","").replace("–","-")
-        for key,(name,target,maximum) in DISPLAY_FIELDS.items():
-            match=re.match(rf"^(?:{name})(?=\s|[:(=\-]|$)\s*(?:(?:\(\s*({unit})\s*\))|(?:,?\s*({unit})(?=\s|[:=]|$)))?\s*[:=\-]?\s*(.*)$",line,re.I)
-            if not match: continue
-            paren_unit,bare_unit,tail=match.groups()
-            declared_unit=paren_unit or bare_unit
-            # Remove a clearly explicit percentage daily-value suffix only.
-            tail=re.sub(r"\s+\d+(?:[.,]\d+)?\s*%\s*(?:DV|RDA)?\s*$","",tail,flags=re.I).strip()
-            # A bare number can be understood only with a header unit or 'Calories'.
-            simple=re.fullmatch(rf"({number})\s*({unit})?\s*",tail,re.I)
-            pairs=[]
-            if simple:
-                n,u=simple.groups()
-                u=u or declared_unit
-                if not u and re.match(r"(?i)^calories?\b",line): u="kcal"
-                if u: pairs=[(n,u)]
-            elif key.startswith("energy_"):
-                # Energy can be explicitly printed in both kcal and kJ on one row.
-                dual=re.fullmatch(rf"({number})\s*({unit})\s*(?:[/,;]\s*|\(\s*|\s+)({number})\s*({unit})\s*\)?",tail,re.I)
-                if dual:
-                    a,b,c,d=dual.groups()
-                    if {canonical(b),canonical(d)}=={"kcal","kJ"}: pairs=[(a,b),(c,d)]
+    # Common OCR and manufacturer label variants.
+    aliases={
+        "energy_kcal":r"energy(?:\s+value)?|calories?|calorific\s+value|ஆற்றல்|கலோரிகள்",
+        "energy_kj":r"energy(?:\s+value)?|calories?|calorific\s+value|ஆற்றல்|கலோரிகள்",
+        "total_fat":r"total\s+fats?|fats?|மொத்த\s+கொழுப்பு",
+        "sat_fat":r"(?:of\s+which\s+)?sat(?:urated)?\.?\s+fat(?:s|ty\s+acids)?|saturates|sfa|நிறைவுற்ற\s+கொழுப்பு",
+        "cholesterol":r"cholesterol|cholestrol|cholestero[l1]|கொலஸ்ட்ரால்|கொலஸ்டிரால்",
+        "carbohydrates":r"total\s+carbohydrates?|carbohydrates?|carbs|carbohydrate\s*\(total\)|கார்போஹைட்ரேட்|மாவுச்சத்து",
+        "sugar":r"total\s+sugars?|(?:of\s+which\s+)?sugars?(?:\s*\(total\))?|மொத்த\s+சர்க்கரை|சர்க்கரை",
+        "fiber":r"(?:total\s+)?dietary\s+fib(?:er|re)|fib(?:er|re)|நார்ச்சத்து",
+    }
+    raw=unicodedata.normalize("NFKC",raw).replace("–","-").replace("—","-").replace("−","-")
+    # Split semicolon/pipe-separated nutrient rows only when a nutrient label follows.
+    all_names="|".join(f"(?:{aliases.get(k, name)})" for k,(name,_,_) in DISPLAY_FIELDS.items())
+    raw=re.sub(rf"[;|]\s*(?=(?:{all_names})(?=\s|[:(=\-\d]|$))","\n",raw,flags=re.I)
+    lines=[re.sub(r"^[\s•·*|:>\-]+","",line).strip() for line in raw.splitlines() if line.strip()]
+    def note(k,source,status,quantity=""):
+        details[k].append((source,status,quantity))
+    for i,line in enumerate(lines):
+        for key,(default_name,target,maximum) in DISPLAY_FIELDS.items():
+            name=aliases.get(key,default_name)
+            m=re.match(rf"^(?:{name})(?=\s|[:(=/\-.,\d]|$)",line,re.I)
+            if not m: continue
+            tail=line[m.end():].strip()
+            # Prevent generic 'fat' or 'sugar' labels from taking a different named row.
+            if key=="sugar" and re.match(r"(?i)^\s*added\b",tail): continue
+            if key=="total_fat" and re.match(r"(?i)^\s*(?:saturated|trans)\b",tail): continue
+            if re.match(r"(?i)^\s*(?:content\s+)?(?:per\s+)?100\s*(?:g|ml)\b",tail):
+                tail=re.sub(r"(?i)^\s*(?:content\s+)?(?:per\s+)?100\s*(?:g|ml)\b","",tail,1)
+            tail=re.sub(r"(?i)^\s*(?:content\b|value\b|amount\b)\s*","",tail)
+            tail=re.sub(r"^-\s+","",tail.lstrip(" :;=,|"))
+            # Units may be written as (g), [mg], /g, g or kcal before the values.
+            unit_match=re.match(rf"^(?:[\[(]\s*({unit})\s*\.?\s*[\])]|/?\s*({unit})(?=\s|[:=]|\d|$))",tail,re.I)
+            prefix_unit=None
+            if unit_match:
+                prefix_unit=unit_match.group(1) or unit_match.group(2)
+                tail=re.sub(r"^-\s+","",tail[unit_match.end():].lstrip(" :;=,|"))
+            source=line
+            # OCR can put a row's numbers on its next line. Join only a numeric row.
+            if not tail and i+1<len(lines):
+                following=lines[i+1]
+                if re.match(rf"^(?:{number}|[<>≤≥]\s*{number})",following):
+                    tail=following
+                    source=line+" / "+following
+            # A less-than or range is not a measured exact value.
+            if re.search(r"[<>≤≥]|\bless than\b|\btrace\b",tail,re.I) or re.search(rf"{number}\s*[-–]\s*{number}",tail):
+                note(key,source,"qualifier"); continue
+            # Remove explicit daily-value percentages, never an unidentified numeric column.
+            tail=re.sub(rf"{number}\s*%\s*(?:DV|RDA)?","",tail,flags=re.I).strip()
+            token_pattern=rf"({number})\s*({unit})?(?=\s|[,;|/()\[\]]|$)"
+            matches=list(re.finditer(token_pattern,tail,re.I))
+            if not matches:
+                note(key,source,"no_value"); continue
+            residual=re.sub(token_pattern," ",tail,flags=re.I)
+            if re.search(r"[^\s,;|/()\[\].]",residual):
+                note(key,source,"unclear"); continue
+            # Header/row unit applies to all columns; otherwise infer only from an
+            # explicit unit in the same row if all explicit units agree.
+            explicit={canonical(x.group(2)) for x in matches if x.group(2)}
+            common=prefix_unit or (next(iter(explicit)) if len(explicit)==1 else None)
+            pairs=[(x.group(1),x.group(2) or common) for x in matches]
+            energy=key.startswith("energy_")
+            if energy and len(pairs)==2 and all(u for _,u in pairs) and {canonical(u) for _,u in pairs}=={"kcal","kJ"}:
+                # Two energy units describe one quantity, not two table columns.
+                pairs=[(n,u) for n,u in pairs if canonical(u)==target]
+            elif len(pairs)>1:
+                if column=="auto":
+                    note(key,source,"multiple", " / ".join(n+(" "+u if u else "") for n,u in pairs)); continue
+                idx=int(column)-1
+                if idx>=len(pairs):
+                    note(key,source,"column_missing"); continue
+                pairs=[pairs[idx]]
+            elif column in ("2","3"):
+                # The OCR may have missed a column: do not mix a one-value row
+                # with an explicitly selected later nutrition column.
+                note(key,source,"column_missing"); continue
             for n,u in pairs:
-                v=numeric(n); actual=canonical(u)
-                if target=="kJ" or target=="kcal":
+                status="picked"
+                if not u:
+                    if energy and re.match(r"(?i)^calories?\b",line):
+                        u="kcal"
+                    elif assume_units:
+                        u="kcal" if energy else target
+                        status="assumed_unit"
+                    else:
+                        note(key,source,"unit_missing",n); continue
+                actual=canonical(u)
+                if energy:
                     if actual!=target: continue
                 elif actual not in ("g","mg"): continue
-                elif actual=="mg" and target=="g": v/=1000
+                v=numeric(n)
+                if actual=="mg" and target=="g": v/=1000
                 elif actual=="g" and target=="mg": v*=1000
-                if 0<=v<=maximum: seen[key].append(v)
-    for k,vals in seen.items():
-        if len(vals)==1: result[k]=vals[0]
-    return result
+                if 0<=v<=maximum:
+                    seen[key].append(v)
+                    note(key,source,status,f"{v:g} {target}")
+                else: note(key,source,"out_of_range")
+    for key,vals in seen.items():
+        unique=set(vals)
+        if len(unique)==1 and not any(item[1] in ("multiple","column_missing","qualifier","unclear") for item in details[key]):
+            result[key]=vals[0]
+        elif len(unique)>1:
+            note(key,"","conflict"," / ".join(f"{v:g}" for v in sorted(unique)))
+    return (result,details) if evidence else result
 
 profile_labels={
     "general":tr("General demo","பொது மாதிரி"),
@@ -220,8 +294,31 @@ with st.container(border=True):
 if mode=="nutrition":
     with st.container(border=True):
         st.button(tr("Read values from text","உரையிலிருந்து மதிப்புகளை எடு"),on_click=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1))
-        parsed=parse_extended_label(text)
+        extraction_column=st.selectbox(tr("Nutrition table columns","ஊட்டச்சத்து அட்டவணை நெடுவரிசைகள்"),["auto","1","2","3"],format_func={"auto":tr("Automatic — only clear single values","தானாக — தெளிவான ஒற்றை மதிப்புகள்"),"1":tr("First numeric column","முதல் எண் நெடுவரிசை"),"2":tr("Second numeric column","இரண்டாம் எண் நெடுவரிசை"),"3":tr("Third numeric column","மூன்றாம் எண் நெடுவரிசை")}.get,key="extract_column",on_change=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1))
+        assume_units=st.checkbox(tr("Suggest standard units for rows with no printed unit (check each suggestion)","அலகு இல்லாத வரிகளுக்கு வழக்கமான அலகுகளை பரிந்துரைக்கவும் (ஒவ்வொன்றையும் சரிபார்க்கவும்)"),value=False,key="extract_assume_units",on_change=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1))
+        parsed,extraction_details=parse_extended_label(text,extraction_column,assume_units,evidence=True)
         ver=st.session_state.field_version
+        st.caption(tr("Select the correct numeric column if OCR shows more than one value per nutrient. The selected column must match the label basis below.","ஒரு ஊட்டச்சத்துக்கு பல மதிப்புகள் இருந்தால் சரியான எண் நெடுவரிசையைத் தேர்ந்தெடுக்கவும். அது கீழேயுள்ள அளவு அடிப்படையுடன் பொருந்த வேண்டும்."))
+        if text.strip():
+            found=sum(v is not None for v in parsed.values())
+            st.write(tr("Auto-filled nutrition fields: ","தானாக நிரப்பப்பட்ட ஊட்டச்சத்து மதிப்புகள்: ")+f"{found}/{len(DISPLAY_FIELDS)}")
+            status_names={
+              "picked":tr("Extracted — verify","எடுக்கப்பட்டது — சரிபார்க்கவும்"),
+              "assumed_unit":tr("Suggested unit — verify","பரிந்துரைத்த அலகு — சரிபார்க்கவும்"),
+              "multiple":tr("Multiple values — choose column","பல மதிப்புகள் — நெடுவரிசையைத் தேர்ந்தெடுக்கவும்"),
+              "column_missing":tr("Column not clear","நெடுவரிசை தெளிவில்லை"),
+              "unit_missing":tr("Unit missing — verify manually","அலகு இல்லை — கைமுறையாக சரிபார்க்கவும்"),
+              "qualifier":tr("Range or limit — not an exact quantity","வரம்பு — சரியான அளவு அல்ல"),
+              "unclear":tr("Unclear OCR — review","தெளிவற்ற OCR — சரிபார்க்கவும்"),
+              "no_value":tr("No numeric value","எண் மதிப்பு இல்லை"),
+              "conflict":tr("Conflicting values","முரண்பட்ட மதிப்புகள்"),
+              "out_of_range":tr("Outside supported input range","உள்ளீட்டு வரம்புக்கு வெளியே")}
+            rows=[{tr("Nutrient","ஊட்டச்சத்து"):labels[k],tr("OCR evidence","OCR ஆதாரம்"):line,tr("Candidate","மதிப்பு"):v,tr("Status","நிலை"):status_names[status]} for k in DISPLAY_FIELDS for line,status,v in extraction_details[k]]
+            if rows:
+                with st.expander(tr("Review OCR extraction evidence","OCR ஆதாரத்தை சரிபார்க்கவும்")):
+                    st.dataframe(rows,hide_index=True,width="stretch")
+            else:
+                st.info(tr("No recognised nutrition rows. Upload the nutrition table (not only the ingredients), or correct the extracted text above.","ஊட்டச்சத்து வரிகள் கண்டறியப்படவில்லை. பொருட்கள் பட்டியல் மட்டும் அல்லாமல் ஊட்டச்சத்து அட்டவணையைப் பதிவேற்றவும் அல்லது மேலே உரையைத் திருத்தவும்."))
         basis_options=["unknown","100g","100ml","serving"]
         basis_names={"unknown":tr("Select label basis","அளவு அடிப்படையைத் தேர்ந்தெடுக்கவும்"),"100g":tr("Per 100 g","100 கிராமுக்கு"),"100ml":tr("Per 100 mL","100 மி.லிக்கு"),"serving":tr("Per serving","ஒரு பரிமாறலுக்கு")}
         basis="unknown"
@@ -229,7 +326,7 @@ if mode=="nutrition":
         if re.search(r"(?i)per\s*100\s*ml\b",text): basis="100ml" if basis=="unknown" else "unknown"
         if re.search(r"(?i)per\s*serving\b",text): basis="serving" if basis=="unknown" else "unknown"
         basis=st.selectbox(tr("Nutrition label basis","ஊட்டச்சத்து அளவு அடிப்படை"),basis_options,index=basis_options.index(basis),format_func=basis_names.get,key=f"basis_{ver}",on_change=lambda: setattr(st.session_state,f"verified_{ver}",False))
-        st.caption(tr("Check the original label and use the same basis for all entries. Missing quantities stay blank. For multi-column labels, choose and enter the correct values manually. Calories are energy in kcal; kJ is an alternative unit.","அசல் லேபிளைச் சரிபார்த்து அனைத்து மதிப்புகளுக்கும் ஒரே அடிப்படையைப் பயன்படுத்தவும். தெரியாத அளவுகள் காலியாக இருக்கும். பல நெடுவரிசைகள் இருந்தால் சரியான மதிப்புகளை கைமுறையாக உள்ளிடவும். கலோரி என்பது kcal ஆற்றல்; kJ மற்றொரு அலகு."))
+        st.caption(tr("Check the original label and use the same basis for all entries. Missing quantities stay blank. For multi-column labels, choose the matching numeric column above or enter the correct values manually. Calories are energy in kcal; kJ is an alternative unit.","அசல் லேபிளைச் சரிபார்த்து அனைத்து மதிப்புகளுக்கும் ஒரே அடிப்படையைப் பயன்படுத்தவும். தெரியாத அளவுகள் காலியாக இருக்கும். பல நெடுவரிசைகள் இருந்தால் சரியான மதிப்புகளை கைமுறையாக உள்ளிடவும். கலோரி என்பது kcal ஆற்றல்; kJ மற்றொரு அலகு."))
         def unverify():
             st.session_state[f"verified_{ver}"]=False
             st.session_state.analysis=None
