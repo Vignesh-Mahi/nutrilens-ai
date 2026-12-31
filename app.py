@@ -1,4 +1,5 @@
 import streamlit as st
+from io import BytesIO
 from PIL import Image
 from engine import SAMPLES, FIELDS, PROFILES, extract_image, get_ocr_languages, parse_label, ingredient_flags, score
 
