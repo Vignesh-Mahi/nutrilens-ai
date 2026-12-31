@@ -29,6 +29,35 @@ def score_band(total):
     return "#137A42", "#E1F5E8", "76–100", "Green", "பச்சை"
 
 
+def partial_demo_score(values, profile, basis, serving_size=None, serving_unit="g"):
+    """Educational-only weighted index using at least two known scoring inputs.
+    No missing values are imputed. Per-volume and per-mass indexes are separate.
+    """
+    if basis not in ("100g","100ml","serving"):
+        return None,"basis"
+    if basis=="serving" and (serving_size is None or serving_size<=0):
+        return None,"serving"
+    factor=100/serving_size if basis=="serving" else 1.0
+    norm={k:float(values[k])*factor for k in FIELDS if values.get(k) is not None}
+    normalized_basis=("100g" if serving_unit=="g" else "100ml") if basis=="serving" else basis
+    if any(v<0 or (normalized_basis=="100g" and v>(100000 if k=="sodium" else 100)) for k,v in norm.items()):
+        return None,"inconsistent"
+    if normalized_basis=="100g" and any(values.get(k) is not None and values[k]*factor>100 for k in ("total_fat","carbohydrates","protein")):
+        return None,"inconsistent"
+    if values.get("total_fat") is not None and values.get("sat_fat") is not None and values["sat_fat"]>values["total_fat"]:
+        return None,"inconsistent"
+    if values.get("carbohydrates") is not None and values.get("sugar") is not None and values["sugar"]>values["carbohydrates"]:
+        return None,"inconsistent"
+    if len(norm)<2:
+        return None,"coverage"
+    scales={"sugar":40,"sat_fat":20,"sodium":1000,"fiber":10}
+    subs={k:100*(min(v/scales[k],1) if k=="fiber" else 1-min(v/scales[k],1)) for k,v in norm.items()}
+    all_weights=PROFILES[profile]
+    weights={k:all_weights[k] for k in subs}
+    total=round(sum(subs[k]*weights[k] for k in subs)/sum(weights.values()))
+    missing=[k for k in FIELDS if k not in norm]
+    return (total,subs,weights,missing,normalized_basis),None
+
 # Keep the original four-component scoring formula unchanged. The expanded
 # nutrition panel reports additional declared quantities without inventing values.
 DISPLAY_FIELDS = {
@@ -209,9 +238,18 @@ if mode=="nutrition":
         for i,k in enumerate(DISPLAY_FIELDS):
             with cols[i%2]:
                 values[k]=st.number_input(f"{labels[k]} ({DISPLAY_FIELDS[k][1]})",min_value=0.0,max_value=DISPLAY_FIELDS[k][2],value=parsed[k],step=0.1,format="%.2f",key=f"{k}_{ver}",on_change=unverify)
+        serving_size=None
+        serving_unit="g"
+        if basis=="serving":
+            st.caption(tr("To calculate a comparable per-100-unit demo score, enter the exact serving size printed on the label. Leave blank if unknown.","100 அலகுக்கான மாதிரி மதிப்பெண்ணுக்கு, லேபிளில் அச்சிடப்பட்ட பரிமாறல் அளவை உள்ளிடவும். தெரியாவிட்டால் காலியாக விடவும்."))
+            sc1,sc2=st.columns(2)
+            with sc1:
+                serving_size=st.number_input(tr("Serving size","பரிமாறல் அளவு"),min_value=0.1,max_value=10000.0,value=None,step=1.0,key=f"size_{ver}",on_change=unverify)
+            with sc2:
+                serving_unit=st.selectbox(tr("Serving size unit","பரிமாறல் அலகு"),["g","mL"],key=f"size_unit_{ver}",on_change=unverify)
         verified=st.checkbox(tr("I checked the entered quantities and their basis against the original label.","உள்ளிட்ட அளவுகளையும் அவற்றின் அடிப்படையையும் அசல் லேபிளுடன் சரிபார்த்தேன்."),key=f"verified_{ver}")
         if "last_review" not in st.session_state: st.session_state.last_review=None
-        signature=(text,basis,tuple(values.values()))
+        signature=(text,basis,serving_size,serving_unit,tuple(values.values()))
         if st.session_state.last_review!=signature:
             st.session_state.last_review=signature
             # A new widget key for analysis ensures new data must be actively analysed.
@@ -220,8 +258,7 @@ if mode=="nutrition":
             st.session_state.analysis=(signature,profile)
         if all(v is None for v in values.values()):
             st.info(tr("No numerical nutrition data found. Enter values if listed, or switch to Ingredient Analysis.","ஊட்டச்சத்து அளவுகள் கிடைக்கவில்லை. லேபிளில் இருந்தால் உள்ளிடவும் அல்லது பொருட்கள் பகுப்பாய்வைத் தேர்ந்தெடுக்கவும்."))
-        if basis!="100g" or any(values[k] is None for k in FIELDS):
-            st.caption(tr("A partial nutrition report is available. The optional demonstration score requires the original four components per 100 g; missing fields are not estimated.","பகுதி ஊட்டச்சத்து அறிக்கை கிடைக்கும். மாதிரி மதிப்பெண்ணுக்கு 100 கிராமுக்கான அசல் நான்கு கூறுகள் தேவை; விடுபட்டவை ஊகிக்கப்படாது."))
+        st.caption(tr("The demo score needs at least two of four scoring nutrients: total sugars, saturated fat, sodium and fibre. Missing quantities are excluded, never estimated. Per-serving values require the printed serving size for normalization.","மாதிரி மதிப்பெண்ணுக்கு சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம், நார்ச்சத்து ஆகிய நான்கில் குறைந்தது இரண்டு தேவை. விடுபட்ட அளவுகள் கணக்கில் சேர்க்கப்படாது. ஒரு பரிமாறலுக்கான மதிப்புகளுக்கு அச்சிடப்பட்ட பரிமாறல் அளவு தேவை."))
 
     st.subheader(tr("3. Ingredient keyword checks","3. பொருட்களின் சொல் சரிபார்ப்பு"))
     names={"wheat":tr("Wheat","கோதுமை"),"milk":tr("Milk-related word","பால் தொடர்பான சொல்"),"soy":tr("Soy","சோயா"),"nuts":tr("Nut-related word","கொட்டை தொடர்பான சொல்"),"egg":tr("Egg","முட்டை"),"sugar":tr("Sugar-related word","சர்க்கரை தொடர்பான சொல்")}
@@ -253,15 +290,21 @@ if mode=="nutrition":
             st.warning(tr("A nutrient exceeds 100 g per 100 g. Check the label or selected column.","100 கிராமுக்கு ஒரு ஊட்டச்சத்து 100 கிராமை விட அதிகமாக உள்ளது. லேபிளைச் சரிபார்க்கவும்."))
         if values["total_fat"] is not None and values["sat_fat"] is not None and values["sat_fat"]>values["total_fat"]:
             st.warning(tr("Saturated fat exceeds total fat. Verify the label entries.","நிறைவுற்ற கொழுப்பு மொத்த கொழுப்பை விட அதிகமாக உள்ளது. மதிப்புகளைச் சரிபார்க்கவும்."))
-    score_ready=confirmed and basis=="100g" and all(values[k] is not None and values[k]<=(100000 if k=="sodium" else 100) for k in FIELDS)
-    if score_ready:
-        total,subs,weights=score(values,profile)
+    result,reason=partial_demo_score(values,profile,basis,serving_size,serving_unit) if confirmed else (None,None)
+    if result is not None:
+        total,subs,weights,missing,normalized_basis=result
+        score_title=tr("Partial illustrative score","பகுதி மாதிரி மதிப்பெண்") if missing else tr("Illustrative score","மாதிரி மதிப்பெண்")
+        if missing:
+            st.warning(tr("Partial score — based on available verified components only. Not comparable with scores that use a different set of components; not a food safety or health rating.","பகுதி மதிப்பெண் — கிடைக்கும் சரிபார்க்கப்பட்ட கூறுகளின் அடிப்படையில் மட்டுமே. வேறு கூறுகளைக் கொண்ட மதிப்பெண்களுடன் ஒப்பிட முடியாது; இது உணவுப் பாதுகாப்பு அல்லது உடல்நல மதிப்பீடு அல்ல."))
+        st.caption(tr("Scoring basis: ","மதிப்பீட்டு அடிப்படை: ")+basis_names[normalized_basis]+tr(" · Mass and volume scores are separate."," · எடை மற்றும் கனஅளவு மதிப்பெண்கள் தனித்தனியானவை."))
+        if basis=="serving":
+            st.caption(tr("Converted from the verified serving size: ","சரிபார்த்த பரிமாறல் அளவிலிருந்து மாற்றப்பட்டது: ")+f"{serving_size:g} {serving_unit}")
         a,b=st.columns([1,2])
         with a:
             with st.container(border=True):
                 color,background,band,en,ta=score_band(total)
                 st.markdown(f"""<div style="background:{background};border:2px solid {color};border-radius:16px;padding:18px;color:{color}">
-                <div style="font-weight:600;font-size:1rem">{tr("Illustrative score","மாதிரி மதிப்பெண்")}</div>
+                <div style="font-weight:600;font-size:1rem">{score_title}</div>
                 <div style="font-size:2.8rem;font-weight:800;line-height:1.2">{total}<span style="font-size:1.15rem;font-weight:600"> / 100</span></div>
                 <div style="height:10px;background:#d1d5db;border-radius:10px;overflow:hidden;margin:12px 0">
                 <div role="progressbar" aria-valuenow="{total}" aria-valuemin="0" aria-valuemax="100" style="width:{total}%;height:100%;background:{color}"></div></div>
@@ -272,21 +315,33 @@ if mode=="nutrition":
                 <span style="color:#9A6700;background:#FFF2BF;padding:3px 9px;border-radius:7px">51–75</span>
                 <span style="color:#137A42;background:#E1F5E8;padding:3px 9px;border-radius:7px">76–100</span></div>""",unsafe_allow_html=True)
                 st.caption(tr("Colour bands are display categories only, not validated health or safety thresholds.","வண்ணப் பிரிவுகள் காட்சி வகைகள் மட்டுமே; சரிபார்க்கப்பட்ட உடல்நலம் அல்லது பாதுகாப்பு வரம்புகள் அல்ல."))
+                st.caption(tr("Score coverage: ","மதிப்பெண் தரவு: ")+f"{len(subs)}/4")
+                if missing:
+                    st.caption(tr("Not included: ","சேர்க்கப்படாதவை: ")+", ".join(labels[k] for k in missing))
                 st.caption(profile_labels[profile])
                 st.caption(tr("Higher = higher fictional weighted index. Not a recommendation to eat or avoid a product.","அதிக மதிப்பு = கற்பனை எடையிட்ட குறியீட்டின் அதிக மதிப்பு. உணவை உண்ண அல்லது தவிர்க்கும் பரிந்துரை அல்ல."))
         with b:
             with st.container(border=True):
                 st.markdown("**"+tr("Component score and weight","கூறு மதிப்பெண் மற்றும் எடை")+"**")
                 for k in FIELDS:
-                    st.write(f"{labels[k]} · {subs[k]:.1f}/100 · ×{weights[k]}")
-                    st.progress(int(subs[k]))
+                    if k in subs:
+                        st.write(f"{labels[k]} · {subs[k]:.1f}/100 · ×{weights[k]}")
+                        st.progress(int(subs[k]))
+                    else:
+                        st.caption(labels[k]+" — "+tr("Not reported; excluded","குறிப்பிடப்படவில்லை; சேர்க்கப்படவில்லை"))
         with st.expander(tr("How the score is calculated","மதிப்பெண் கணக்கிடும் முறை"),expanded=True):
-            st.write(tr("The four component scores use invented normalization scales, capped at 0–100. The selected fictional profile changes the weights. The scales are not dietary limits, medical thresholds, or regulatory standards.","நான்கு கூறுகளுக்கான கற்பனை அளவுகோல்கள் 0–100 வரை வரையறுக்கப்படுகின்றன. தேர்ந்தெடுத்த கற்பனை சுயவிவரம் எடைகளை மாற்றுகிறது. இவை உணவு வரம்புகளோ மருத்துவ அளவுகளோ ஒழுங்குமுறைத் தரங்களோ அல்ல."))
-            st.code("Sugar: 100 × (1 − min(sugar_g / 40, 1))\nSat. fat: 100 × (1 − min(sat_fat_g / 20, 1))\nSodium: 100 × (1 − min(sodium_mg / 1000, 1))\nFibre: 100 × min(fibre_g / 10, 1)\nTotal = round(sum(component × weight) / sum(weights))")
+            st.write(tr("Component scores use invented normalization scales, capped at 0–100, on a per-100-g or per-100-mL basis. The weighted average uses only available scoring components. The selected fictional profile changes the weights. These scales are not dietary limits, medical thresholds, or regulatory standards.","100 கிராம் அல்லது 100 மி.லி அடிப்படையில் கற்பனை அளவுகோல்கள் 0–100 வரை உள்ளன. கிடைக்கும் கூறுகள் மட்டுமே எடையிட்ட சராசரியில் சேர்க்கப்படும். இவை உணவு வரம்புகளோ மருத்துவ அளவுகளோ அல்ல."))
+            st.code("Sugar: 100 × (1 − min(sugar_g / 40, 1))\nSat. fat: 100 × (1 − min(sat_fat_g / 20, 1))\nSodium: 100 × (1 − min(sodium_mg / 1000, 1))\nFibre: 100 × min(fibre_g / 10, 1)\nTotal = round(sum(available component × weight) / sum(available weights))")
         st.markdown("**"+tr("Suggested next steps","அடுத்த படிகள்")+"**")
-        st.write(tr("• Compare two products using the same per-100-g basis.\n• Review the original label, including serving size and allergen warnings.\n• Ask a qualified healthcare professional about individual dietary requirements.","• ஒரே 100 கிராம் அடிப்படையில் இரண்டு பொருட்களை ஒப்பிடுங்கள்.\n• பரிமாறல் அளவு மற்றும் ஒவ்வாமை எச்சரிக்கைகள் உட்பட அசல் லேபிளைப் பாருங்கள்.\n• தனிப்பட்ட உணவுத் தேவைகளுக்கு தகுதியான மருத்துவ நிபுணரிடம் ஆலோசிக்கவும்."))
+        st.write(tr("• Compare illustrative scores only when they use the same basis, components and profile.\n• Review the original label, including serving size and allergen warnings.\n• Ask a qualified healthcare professional about individual dietary requirements.","• ஒரே அடிப்படை, கூறுகள், சுயவிவரம் கொண்ட மாதிரி மதிப்பெண்களை மட்டும் ஒப்பிடுங்கள்.\n• பரிமாறல் அளவு மற்றும் ஒவ்வாமை எச்சரிக்கைகள் உட்பட அசல் லேபிளைப் பாருங்கள்.\n• தனிப்பட்ட உணவுத் தேவைகளுக்கு தகுதியான மருத்துவ நிபுணரிடம் ஆலோசிக்கவும்."))
     elif confirmed:
-        st.info(tr("Nutrition report completed. Demonstration score not available for this basis or incomplete/inconsistent four-component data.","ஊட்டச்சத்து அறிக்கை முடிந்தது. இந்த அளவு அடிப்படையில் அல்லது முழுமையற்ற நான்கு கூறுகளுக்கு மாதிரி மதிப்பெண் கிடைக்காது."))
+        explanations={
+            "basis":tr("Choose the printed nutrition label basis.","லேபிளில் உள்ள அளவு அடிப்படையைத் தேர்ந்தெடுக்கவும்."),
+            "serving":tr("Enter the exact serving size in grams or mL printed on the label; verify the entries and analyse again.","லேபிளில் உள்ள பரிமாறல் அளவை கிராம் அல்லது மி.லி.யில் உள்ளிட்டு, சரிபார்த்து மீண்டும் பகுப்பாய்வு செய்யவும்."),
+            "inconsistent":tr("Some nutrition entries appear inconsistent. Check the units, serving size, and nutrient quantities on the original label.","சில அளவுகள் முரண்படுகின்றன. அசல் லேபிளில் அலகு, பரிமாறல் அளவு மற்றும் ஊட்டச்சத்து மதிப்புகளைச் சரிபார்க்கவும்."),
+            "coverage":tr("At least two verified scoring nutrients are required: total sugars, saturated fat, sodium or fibre. Check the label and enter any available quantities.","சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம், நார்ச்சத்து ஆகியவற்றில் குறைந்தது இரண்டு சரிபார்க்கப்பட்ட அளவுகள் தேவை. லேபிளைச் சரிபார்க்கவும்."),
+        }
+        st.info(tr("Nutrition report completed. Score not available: ","ஊட்டச்சத்து அறிக்கை முடிந்தது. மதிப்பெண் கிடைக்கவில்லை: ")+explanations.get(reason,""))
     else:
         st.info(tr("Verify the label data and select Analyse to generate the nutrition report.","ஊட்டச்சத்து அறிக்கையை உருவாக்க தரவைச் சரிபார்த்து பகுப்பாய்வு செய்யுங்கள்."))
 
