@@ -31,7 +31,7 @@ def score_band(total):
 
 
 def partial_demo_score(values, profile, basis, serving_size=None, serving_unit="g"):
-    """Educational-only weighted index using at least two known scoring inputs.
+    """Educational-only weighted index using any known scoring inputs.
     No missing values are imputed. Per-volume and per-mass indexes are separate.
     """
     if basis not in ("100g","100ml","serving"):
@@ -49,7 +49,7 @@ def partial_demo_score(values, profile, basis, serving_size=None, serving_unit="
         return None,"inconsistent"
     if values.get("carbohydrates") is not None and values.get("sugar") is not None and values["sugar"]>values["carbohydrates"]:
         return None,"inconsistent"
-    if len(norm)<2:
+    if not norm:
         return None,"coverage"
     scales={"sugar":40,"sat_fat":20,"sodium":1000,"fiber":10}
     subs={k:100*(min(v/scales[k],1) if k=="fiber" else 1-min(v/scales[k],1)) for k,v in norm.items()}
@@ -372,7 +372,7 @@ if mode=="nutrition":
             st.session_state.analysis=(signature,profile)
         if all(v is None for v in values.values()):
             st.info(tr("No numerical nutrition data found. Enter values if listed, or switch to Ingredient Analysis.","ஊட்டச்சத்து அளவுகள் கிடைக்கவில்லை. லேபிளில் இருந்தால் உள்ளிடவும் அல்லது பொருட்கள் பகுப்பாய்வைத் தேர்ந்தெடுக்கவும்."))
-        st.caption(tr("The demo score needs at least two of four scoring nutrients: total sugars, saturated fat, sodium and fibre. Missing quantities are excluded, never estimated. Per-serving values require the printed serving size for normalization.","மாதிரி மதிப்பெண்ணுக்கு சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம், நார்ச்சத்து ஆகிய நான்கில் குறைந்தது இரண்டு தேவை. விடுபட்ட அளவுகள் கணக்கில் சேர்க்கப்படாது. ஒரு பரிமாறலுக்கான மதிப்புகளுக்கு அச்சிடப்பட்ட பரிமாறல் அளவு தேவை."))
+        st.caption(tr("The illustrative score uses any available verified scoring nutrient: total sugars, saturated fat, sodium or fibre. Missing values are excluded. A single-component result reflects only that nutrient. Per-serving values require the printed serving size for normalization.","சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம், நார்ச்சத்து ஆகியவற்றில் கிடைக்கும் சரிபார்க்கப்பட்ட மதிப்புகளை மட்டும் பயன்படுத்தி மாதிரி மதிப்பெண் கணக்கிடப்படும். ஒரே கூறு இருந்தால் அதன் மதிப்பு மட்டுமே காட்டப்படும். ஒரு பரிமாறலுக்கான மதிப்புகளுக்கு அச்சிடப்பட்ட பரிமாறல் அளவு தேவை."))
 
     st.subheader(tr("3. Ingredient keyword checks","3. பொருட்களின் சொல் சரிபார்ப்பு"))
     names={"wheat":tr("Wheat","கோதுமை"),"milk":tr("Milk-related word","பால் தொடர்பான சொல்"),"soy":tr("Soy","சோயா"),"nuts":tr("Nut-related word","கொட்டை தொடர்பான சொல்"),"egg":tr("Egg","முட்டை"),"sugar":tr("Sugar-related word","சர்க்கரை தொடர்பான சொல்")}
@@ -407,7 +407,9 @@ if mode=="nutrition":
     result,reason=partial_demo_score(values,profile,basis,serving_size,serving_unit) if confirmed else (None,None)
     if result is not None:
         total,subs,weights,missing,normalized_basis=result
-        score_title=tr("Partial illustrative score","பகுதி மாதிரி மதிப்பெண்") if missing else tr("Illustrative score","மாதிரி மதிப்பெண்")
+        score_title=tr("Single-component illustrative score","ஒரு கூறு மாதிரி மதிப்பெண்") if len(subs)==1 else (tr("Partial illustrative score","பகுதி மாதிரி மதிப்பெண்") if missing else tr("Illustrative score","மாதிரி மதிப்பெண்"))
+        if len(subs)==1:
+            st.warning(tr("Only one scoring nutrient is available. This number describes that component only, not the product overall.","ஒரு மதிப்பீட்டு ஊட்டச்சத்து மட்டுமே கிடைக்கிறது. இந்த எண் அந்த கூறை மட்டுமே குறிக்கும்; முழு உணவுப் பொருளை அல்ல."))
         if missing:
             st.warning(tr("Partial score — based on available verified components only. Not comparable with scores that use a different set of components; not a food safety or health rating.","பகுதி மதிப்பெண் — கிடைக்கும் சரிபார்க்கப்பட்ட கூறுகளின் அடிப்படையில் மட்டுமே. வேறு கூறுகளைக் கொண்ட மதிப்பெண்களுடன் ஒப்பிட முடியாது; இது உணவுப் பாதுகாப்பு அல்லது உடல்நல மதிப்பீடு அல்ல."))
         st.caption(tr("Scoring basis: ","மதிப்பீட்டு அடிப்படை: ")+basis_names[normalized_basis]+tr(" · Mass and volume scores are separate."," · எடை மற்றும் கனஅளவு மதிப்பெண்கள் தனித்தனியானவை."))
@@ -453,7 +455,7 @@ if mode=="nutrition":
             "basis":tr("Choose the printed nutrition label basis.","லேபிளில் உள்ள அளவு அடிப்படையைத் தேர்ந்தெடுக்கவும்."),
             "serving":tr("Enter the exact serving size in grams or mL printed on the label; verify the entries and analyse again.","லேபிளில் உள்ள பரிமாறல் அளவை கிராம் அல்லது மி.லி.யில் உள்ளிட்டு, சரிபார்த்து மீண்டும் பகுப்பாய்வு செய்யவும்."),
             "inconsistent":tr("Some nutrition entries appear inconsistent. Check the units, serving size, and nutrient quantities on the original label.","சில அளவுகள் முரண்படுகின்றன. அசல் லேபிளில் அலகு, பரிமாறல் அளவு மற்றும் ஊட்டச்சத்து மதிப்புகளைச் சரிபார்க்கவும்."),
-            "coverage":tr("At least two verified scoring nutrients are required: total sugars, saturated fat, sodium or fibre. Check the label and enter any available quantities.","சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம், நார்ச்சத்து ஆகியவற்றில் குறைந்தது இரண்டு சரிபார்க்கப்பட்ட அளவுகள் தேவை. லேபிளைச் சரிபார்க்கவும்."),
+            "coverage":tr("No scoring nutrient is available. Enter any verified quantity for total sugars, saturated fat, sodium or fibre. Other nutrients are shown in the nutrition report.","மதிப்பீட்டு ஊட்டச்சத்து கிடைக்கவில்லை. சர்க்கரை, நிறைவுற்ற கொழுப்பு, சோடியம் அல்லது நார்ச்சத்தில் கிடைக்கும் சரிபார்க்கப்பட்ட அளவை உள்ளிடவும். மற்ற ஊட்டச்சத்துகள் அறிக்கையில் இருக்கும்."),
         }
         st.info(tr("Nutrition report completed. Score not available: ","ஊட்டச்சத்து அறிக்கை முடிந்தது. மதிப்பெண் கிடைக்கவில்லை: ")+explanations.get(reason,""))
     else:
