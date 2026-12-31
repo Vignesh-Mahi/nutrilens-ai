@@ -1,5 +1,6 @@
 import streamlit as st
 from io import BytesIO
+import re
 from PIL import Image
 from engine import SAMPLES, FIELDS, PROFILES, extract_image, get_ocr_languages, parse_label, ingredient_flags, score
 
@@ -19,25 +20,108 @@ div[data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:1
 lang=st.sidebar.radio("Language / மொழி",["English","தமிழ்"])
 def tr(en,ta): return ta if lang=="தமிழ்" else en
 
-labels={
-    "sugar":tr("Total sugars","மொத்த சர்க்கரை"),
-    "sat_fat":tr("Saturated fat","நிறைவுற்ற கொழுப்பு"),
-    "sodium":tr("Sodium","சோடியம்"),
-    "fiber":tr("Dietary fibre","நார்ச்சத்து"),
+def score_band(total):
+    """Colour bands for the illustrative integer index, not clinical cutoffs."""
+    if total <= 50:
+        return "#B91C1C", "#FDE8E8", "0–50", "Red", "சிவப்பு"
+    if total <= 75:
+        return "#9A6700", "#FFF2BF", "51–75", "Yellow", "மஞ்சள்"
+    return "#137A42", "#E1F5E8", "76–100", "Green", "பச்சை"
+
+
+# Keep the original four-component scoring formula unchanged. The expanded
+# nutrition panel reports additional declared quantities without inventing values.
+DISPLAY_FIELDS = {
+    "energy_kcal": (r"energy|calories?|calorific value|ஆற்றல்|கலோரிகள்", "kcal", 10000.0),
+    "energy_kj": (r"energy|calories?|calorific value|ஆற்றல்|கலோரிகள்", "kJ", 41840.0),
+    "total_fat": (r"total\s+fat|fat|மொத்த\s+கொழுப்பு", "g", 1000.0),
+    "sat_fat": (r"(?:of\s+which\s+)?saturated\s+fat(?:ty\s+acids)?|saturates|நிறைவுற்ற\s+கொழுப்பு", "g", 1000.0),
+    "cholesterol": (r"cholesterol|cholestrol|கொலஸ்ட்ரால்|கொலஸ்டிரால்", "mg", 1000000.0),
+    "sodium": (r"sodium|சோடியம்", "mg", 1000000.0),
+    "carbohydrates": (r"total\s+carbohydrates?|carbohydrates?|carbs|கார்போஹைட்ரேட்|மாவுச்சத்து", "g", 1000.0),
+    "sugar": (r"total\s+sugars?|(?:of\s+which\s+)?sugars?|மொத்த\s+சர்க்கரை|சர்க்கரை", "g", 1000.0),
+    "fiber": (r"dietary\s+fib(?:er|re)|fib(?:er|re)|நார்ச்சத்து", "g", 1000.0),
+    "protein": (r"total\s+protein|protein|புரதம்", "g", 1000.0),
 }
+labels={
+    "energy_kcal":tr("Calories / Energy","கலோரிகள் / ஆற்றல்"),
+    "energy_kj":tr("Energy","ஆற்றல்"),
+    "total_fat":tr("Total fat","மொத்த கொழுப்பு"),
+    "sat_fat":tr("Saturated fat","நிறைவுற்ற கொழுப்பு"),
+    "cholesterol":tr("Cholesterol","கொலஸ்ட்ரால்"),
+    "sodium":tr("Sodium","சோடியம்"),
+    "carbohydrates":tr("Total carbohydrates","மொத்த கார்போஹைட்ரேட்"),
+    "sugar":tr("Total sugars","மொத்த சர்க்கரை"),
+    "fiber":tr("Dietary fibre","நார்ச்சத்து"),
+    "protein":tr("Protein","புரதம்"),
+}
+def parse_extended_label(raw):
+    """Only unambiguous labelled rows. Multiple columns require manual selection."""
+    result={k:None for k in DISPLAY_FIELDS}
+    seen={k:[] for k in DISPLAY_FIELDS}
+    number=r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
+    unit=r"kilocalories?|kilojoules?|kcal|kJ|mg|g|மி\.கி\.?|கி\.?|கிராம்"
+    def numeric(value):
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?",value):
+            return float(value.replace(",",""))
+        return float(value.replace(",","."))
+    def canonical(value):
+        value=value.lower()
+        if value in ("kcal","kilocalorie","kilocalories"): return "kcal"
+        if value in ("kj","kilojoule","kilojoules"): return "kJ"
+        if value=="mg" or value.startswith("மி"): return "mg"
+        return "g"
+    for line in raw.splitlines():
+        line=line.strip().replace("•","").replace("–","-")
+        for key,(name,target,maximum) in DISPLAY_FIELDS.items():
+            match=re.match(rf"^(?:{name})(?=\s|[:(=\-]|$)\s*(?:(?:\(\s*({unit})\s*\))|(?:,?\s*({unit})(?=\s|[:=]|$)))?\s*[:=\-]?\s*(.*)$",line,re.I)
+            if not match: continue
+            paren_unit,bare_unit,tail=match.groups()
+            declared_unit=paren_unit or bare_unit
+            # Remove a clearly explicit percentage daily-value suffix only.
+            tail=re.sub(r"\s+\d+(?:[.,]\d+)?\s*%\s*(?:DV|RDA)?\s*$","",tail,flags=re.I).strip()
+            # A bare number can be understood only with a header unit or 'Calories'.
+            simple=re.fullmatch(rf"({number})\s*({unit})?\s*",tail,re.I)
+            pairs=[]
+            if simple:
+                n,u=simple.groups()
+                u=u or declared_unit
+                if not u and re.match(r"(?i)^calories?\b",line): u="kcal"
+                if u: pairs=[(n,u)]
+            elif key.startswith("energy_"):
+                # Energy can be explicitly printed in both kcal and kJ on one row.
+                dual=re.fullmatch(rf"({number})\s*({unit})\s*(?:[/,;]\s*|\(\s*|\s+)({number})\s*({unit})\s*\)?",tail,re.I)
+                if dual:
+                    a,b,c,d=dual.groups()
+                    if {canonical(b),canonical(d)}=={"kcal","kJ"}: pairs=[(a,b),(c,d)]
+            for n,u in pairs:
+                v=numeric(n); actual=canonical(u)
+                if target=="kJ" or target=="kcal":
+                    if actual!=target: continue
+                elif actual not in ("g","mg"): continue
+                elif actual=="mg" and target=="g": v/=1000
+                elif actual=="g" and target=="mg": v*=1000
+                if 0<=v<=maximum: seen[key].append(v)
+    for k,vals in seen.items():
+        if len(vals)==1: result[k]=vals[0]
+    return result
+
 profile_labels={
     "general":tr("General demo","பொது மாதிரி"),
     "sugar":tr("Simulated sugar focus","சர்க்கரை கவன மாதிரி"),
     "fat":tr("Simulated saturated-fat focus","கொழுப்பு கவன மாதிரி"),
     "sodium":tr("Simulated sodium focus","சோடியம் கவன மாதிரி"),
 }
+mode=st.sidebar.radio(tr("Analysis mode","பகுப்பாய்வு முறை"),["ingredients","nutrition"],format_func={"ingredients":tr("Ingredient Analysis","பொருட்கள் பகுப்பாய்வு"),"nutrition":tr("Nutritional Analysis","ஊட்டச்சத்து பகுப்பாய்வு")}.get,key="analysis_mode")
 st.sidebar.subheader(tr("Demo settings","மாதிரி அமைப்புகள்"))
-profile=st.sidebar.selectbox(tr("Fictional comparison profile","கற்பனை ஒப்பீட்டு சுயவிவரம்"),list(PROFILES),format_func=profile_labels.get)
-st.sidebar.caption(tr("Changes only the mathematical example weights; not personalised medical advice.","கணித மாதிரியின் எடைகளை மட்டுமே மாற்றும்; தனிப்பட்ட மருத்துவ ஆலோசனை அல்ல."))
+profile="general"
+if mode=="nutrition":
+    profile=st.sidebar.selectbox(tr("Fictional comparison profile","கற்பனை ஒப்பீட்டு சுயவிவரம்"),list(PROFILES),format_func=profile_labels.get)
+    st.sidebar.caption(tr("Changes only the mathematical example weights; not personalised medical advice.","கணித மாதிரியின் எடைகளை மட்டுமே மாற்றும்; தனிப்பட்ட மருத்துவ ஆலோசனை அல்ல."))
 st.sidebar.divider()
 st.sidebar.markdown("**Pollachi Institute of Engineering and Technology**")
 st.sidebar.caption("NutriLens AI • Project prototype")
-st.markdown(f"""<div class="hero"><div class="eyebrow">NUTRILENS AI / PIETECH</div><h1>{tr('Understand what is on your food label.','உணவுப் பொட்டலத் தகவலைப் புரிந்துகொள்ளுங்கள்.')}</h1><p>{tr('Scan a label, verify the extracted values, and explore an explainable demonstration score.','உணவுப் பொட்டலத்தை ஸ்கேன் செய்து, மதிப்புகளைச் சரிபார்த்து, விளக்கமான மாதிரி மதிப்பெண்ணைப் பாருங்கள்.')}</p></div>""",unsafe_allow_html=True)
+st.markdown(f"""<div class="hero"><div class="eyebrow">NUTRILENS AI / PIETECH</div><h1>{tr('Understand what is on your food label.','உணவுப் பொட்டலத் தகவலைப் புரிந்துகொள்ளுங்கள்.')}</h1><p>{tr('Scan a label to identify ingredients, additives and label warnings, or analyse verified nutritional values.','உணவுப் பொட்டலத்தை ஸ்கேன் செய்து பொருட்கள், சேர்க்கைகள், எச்சரிக்கைகளைப் பாருங்கள்; அல்லது சரிபார்த்த ஊட்டச்சத்து மதிப்புகளைப் பகுப்பாய்வு செய்யுங்கள்.')}</p></div>""",unsafe_allow_html=True)
 st.warning(tr("Educational prototype only. Scores are fictional, not clinically validated, not a food safety rating or treatment advice. Do not upload medical records or personal information.","கல்வி மாதிரி மட்டுமே. மதிப்பெண்கள் கற்பனையானவை; மருத்துவ ரீதியாகச் சரிபார்க்கப்படவில்லை. உணவுப் பாதுகாப்பு மதிப்பீடோ சிகிச்சை ஆலோசனையோ அல்ல. மருத்துவப் பதிவுகள் அல்லது தனிப்பட்ட தகவலைப் பதிவேற்ற வேண்டாம்."))
 
 if "label_text" not in st.session_state: st.session_state.label_text=""
@@ -47,7 +131,20 @@ if "field_version" not in st.session_state: st.session_state.field_version=0
 def set_text(value):
     st.session_state.label_text=value
     st.session_state.field_version+=1
-def use_sample(sample): set_text(SAMPLES[sample])
+CHOCOLATE_SAMPLE = """Ingredients: Sugar, Milk Solids (25%), Cocoa Butter, Cocoa Solids, Emulsifiers (442, 476).
+Contains added flavour (Ethyl Vanillin).
+Allergen information: Contains milk.
+Manufactured on equipment that also processes products containing nuts and wheat.
+Fictional demonstration label."""
+def use_sample(sample):
+    if sample=="chocolate":
+        set_text(CHOCOLATE_SAMPLE)
+        return
+    extras={
+        "biscuit":"Energy 480 kcal\nTotal fat 22 g\nCholesterol 8 mg\nTotal carbohydrates 66 g\nProtein 6 g\n",
+        "oats":"Energy 380 kcal\nTotal fat 7 g\nCholesterol 0 mg\nTotal carbohydrates 67 g\nProtein 13 g\n",
+    }
+    set_text(SAMPLES[sample].replace("Total sugars",extras[sample]+"Total sugars",1))
 def clear():
     set_text("")
     st.session_state.reset_counter+=1
@@ -57,7 +154,7 @@ scan,example=st.columns([1.2,1])
 with scan:
     with st.container(border=True):
         st.markdown("**"+tr("Upload food label","உணவுப் பொட்டலத்தைப் பதிவேற்று")+"**")
-        upload=st.file_uploader(tr("Photo of ingredients and nutrition facts (no personal data)","பொருட்கள் மற்றும் ஊட்டச்சத்து அட்டவணையின் படம் (தனிப்பட்ட தகவல் வேண்டாம்)"),type=["png","jpg","jpeg","webp"],key=f"upload_{st.session_state.reset_counter}")
+        upload=st.file_uploader(tr("Photo of ingredient list or nutrition table (no personal data)","பொருட்கள் மற்றும் ஊட்டச்சத்து அட்டவணையின் படம் (தனிப்பட்ட தகவல் வேண்டாம்)"),type=["png","jpg","jpeg","webp"],key=f"upload_{st.session_state.reset_counter}")
         ocr_lang=st.selectbox(tr("Text on label","படத்தில் உள்ள மொழி"),["eng","tam","eng+tam"],format_func={"eng":"English","tam":"தமிழ்","eng+tam":"English + தமிழ்"}.get)
         if upload is not None:
             try:
@@ -80,72 +177,241 @@ with scan:
 with example:
     with st.container(border=True):
         st.markdown("**"+tr("Ready-to-use fictional examples","பயன்படுத்தத் தயாரான கற்பனை மாதிரிகள்")+"**")
-        st.write(tr("Try two sample labels to show how the score changes. No uploaded photo required.","மதிப்பெண் மாற்றத்தை விளக்க இரண்டு மாதிரி லேபிள்களை முயற்சிக்கவும். படம் தேவையில்லை."))
+        st.write(tr("Try fictional labels for ingredient or nutrition analysis. No uploaded photo required.","மதிப்பெண் மாற்றத்தை விளக்க இரண்டு மாதிரி லேபிள்களை முயற்சிக்கவும். படம் தேவையில்லை."))
         st.button(tr("Cocoa crunch biscuits","கோகோ பிஸ்கட்"),on_click=use_sample,args=("biscuit",),use_container_width=True)
         st.button(tr("Plain oat flakes","சாதாரண ஓட்ஸ்"),on_click=use_sample,args=("oats",),use_container_width=True)
+        st.button(tr("Chocolate ingredients sample","சாக்லேட் பொருட்கள் மாதிரி"),on_click=use_sample,args=("chocolate",),use_container_width=True)
         st.button(tr("Clear session inputs","உள்ளீடுகளை அழி"),on_click=clear,use_container_width=True)
         st.caption(tr("Sample data is invented for the presentation. OCR and manual entry work without any paid AI API.","மாதிரித் தரவு விளக்கக்காட்சிக்காக உருவாக்கப்பட்டது. OCR மற்றும் கைமுறை உள்ளீட்டிற்கு கட்டண AI API தேவையில்லை."))
 
 st.subheader(tr("2. Review extracted data","2. எடுக்கப்பட்ட தரவைச் சரிபார்"))
 with st.container(border=True):
     text=st.text_area(tr("Editable label text","திருத்தக்கூடிய லேபிள் உரை"),key="label_text",on_change=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1),height=160,placeholder=tr("OCR output appears here. You can also type the label text.","OCR உரை இங்கு வரும். உரையை நீங்களும் உள்ளிடலாம்."))
-    st.button(tr("Read values from text","உரையிலிருந்து மதிப்புகளை எடு"),on_click=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1))
-    parsed=parse_label(text)
-    ver=st.session_state.field_version
-    st.caption(tr("Enter per 100 g values only. Check the original label, especially if it has multiple columns or quantities per serving. Blank is unknown, never zero.","100 கிராமுக்கான மதிப்புகளை மட்டும் உள்ளிடுங்கள். பல நெடுவரிசைகள் அல்லது ஒரு பரிமாறலுக்கான அளவுகள் இருந்தால் அசல் லேபிளைச் சரிபார்க்கவும். காலியானது தெரியாத மதிப்பு; பூஜ்யம் அல்ல."))
-    def unverify():
-        st.session_state[f"verified_{ver}"]=False
-        st.session_state.analysis=None
-    cols=st.columns(2)
-    values={}
-    for i,k in enumerate(FIELDS):
-        with cols[i%2]:
-            values[k]=st.number_input(f"{labels[k]} ({FIELDS[k][1]} / 100 g)",min_value=0.0,max_value=100000.0 if k=="sodium" else 100.0,value=parsed[k],step=0.1,format="%.2f",key=f"{k}_{ver}",on_change=unverify)
-    verified=st.checkbox(tr("I verified all four numbers and confirm they are per 100 g.","நான்கு மதிப்புகளையும் சரிபார்த்தேன்; அவை 100 கிராமுக்கானவை."),key=f"verified_{ver}")
-    if "last_review" not in st.session_state: st.session_state.last_review=None
-    signature=(text,tuple(values.values()))
-    if st.session_state.last_review!=signature:
-        st.session_state.last_review=signature
-        # A new widget key for analysis ensures new data must be actively analysed.
-        st.session_state.analysis=None
-    if st.button(tr("Analyse verified values","சரிபார்த்த மதிப்புகளை பகுப்பாய்வு செய்"),type="primary",disabled=not verified or any(v is None for v in values.values())):
-        st.session_state.analysis=(signature,profile)
-    if any(v is None for v in values.values()):
-        st.info(tr("All four values are required for a score. Edit or enter missing data.","மதிப்பெண்ணுக்கு நான்கு மதிப்புகளும் தேவை. விடுபட்ட தரவை உள்ளிடவும்."))
 
-st.subheader(tr("3. Ingredient keyword checks","3. பொருட்களின் சொல் சரிபார்ப்பு"))
-names={"wheat":tr("Wheat","கோதுமை"),"milk":tr("Milk-related word","பால் தொடர்பான சொல்"),"soy":tr("Soy","சோயா"),"nuts":tr("Nut-related word","கொட்டை தொடர்பான சொல்"),"egg":tr("Egg","முட்டை"),"sugar":tr("Sugar-related word","சர்க்கரை தொடர்பான சொல்")}
-flags=ingredient_flags(text)
-if text.strip():
-    if flags: st.write(" · ".join(names[k] for k in flags))
-    else: st.write(tr("No tracked keyword detected.","கண்காணிக்கப்பட்ட சொல் கிடைக்கவில்லை."))
-    st.caption(tr("Literal matches anywhere on the label, including warnings. OCR may miss words. This is not allergen detection or proof of safety; check the original package.","எச்சரிக்கைகள் உட்பட லேபிளில் உள்ள சொற்களின் நேரடி பொருத்தங்கள். OCR சில சொற்களைத் தவறவிடலாம். இது ஒவ்வாமை கண்டறிதல் அல்லது பாதுகாப்புக்கான ஆதாரம் அல்ல; அசல் பொட்டலத்தைச் சரிபார்க்கவும்."))
-else: st.caption(tr("Add label text to check common ingredient keywords.","பொதுவான பொருட்களின் சொற்களைச் சரிபார்க்க லேபிள் உரையைச் சேர்க்கவும்."))
+if mode=="nutrition":
+    with st.container(border=True):
+        st.button(tr("Read values from text","உரையிலிருந்து மதிப்புகளை எடு"),on_click=lambda: setattr(st.session_state,"field_version",st.session_state.field_version+1))
+        parsed=parse_extended_label(text)
+        ver=st.session_state.field_version
+        basis_options=["unknown","100g","100ml","serving"]
+        basis_names={"unknown":tr("Select label basis","அளவு அடிப்படையைத் தேர்ந்தெடுக்கவும்"),"100g":tr("Per 100 g","100 கிராமுக்கு"),"100ml":tr("Per 100 mL","100 மி.லிக்கு"),"serving":tr("Per serving","ஒரு பரிமாறலுக்கு")}
+        basis="unknown"
+        if re.search(r"(?i)per\s*100\s*g\b",text): basis="100g"
+        if re.search(r"(?i)per\s*100\s*ml\b",text): basis="100ml" if basis=="unknown" else "unknown"
+        if re.search(r"(?i)per\s*serving\b",text): basis="serving" if basis=="unknown" else "unknown"
+        basis=st.selectbox(tr("Nutrition label basis","ஊட்டச்சத்து அளவு அடிப்படை"),basis_options,index=basis_options.index(basis),format_func=basis_names.get,key=f"basis_{ver}",on_change=lambda: setattr(st.session_state,f"verified_{ver}",False))
+        st.caption(tr("Check the original label and use the same basis for all entries. Missing quantities stay blank. For multi-column labels, choose and enter the correct values manually. Calories are energy in kcal; kJ is an alternative unit.","அசல் லேபிளைச் சரிபார்த்து அனைத்து மதிப்புகளுக்கும் ஒரே அடிப்படையைப் பயன்படுத்தவும். தெரியாத அளவுகள் காலியாக இருக்கும். பல நெடுவரிசைகள் இருந்தால் சரியான மதிப்புகளை கைமுறையாக உள்ளிடவும். கலோரி என்பது kcal ஆற்றல்; kJ மற்றொரு அலகு."))
+        def unverify():
+            st.session_state[f"verified_{ver}"]=False
+            st.session_state.analysis=None
+        cols=st.columns(2)
+        values={}
+        for i,k in enumerate(DISPLAY_FIELDS):
+            with cols[i%2]:
+                values[k]=st.number_input(f"{labels[k]} ({DISPLAY_FIELDS[k][1]})",min_value=0.0,max_value=DISPLAY_FIELDS[k][2],value=parsed[k],step=0.1,format="%.2f",key=f"{k}_{ver}",on_change=unverify)
+        verified=st.checkbox(tr("I checked the entered quantities and their basis against the original label.","உள்ளிட்ட அளவுகளையும் அவற்றின் அடிப்படையையும் அசல் லேபிளுடன் சரிபார்த்தேன்."),key=f"verified_{ver}")
+        if "last_review" not in st.session_state: st.session_state.last_review=None
+        signature=(text,basis,tuple(values.values()))
+        if st.session_state.last_review!=signature:
+            st.session_state.last_review=signature
+            # A new widget key for analysis ensures new data must be actively analysed.
+            st.session_state.analysis=None
+        if st.button(tr("Analyse verified values","சரிபார்த்த மதிப்புகளை பகுப்பாய்வு செய்"),type="primary",disabled=not verified or basis=="unknown" or all(v is None for v in values.values())):
+            st.session_state.analysis=(signature,profile)
+        if all(v is None for v in values.values()):
+            st.info(tr("No numerical nutrition data found. Enter values if listed, or switch to Ingredient Analysis.","ஊட்டச்சத்து அளவுகள் கிடைக்கவில்லை. லேபிளில் இருந்தால் உள்ளிடவும் அல்லது பொருட்கள் பகுப்பாய்வைத் தேர்ந்தெடுக்கவும்."))
+        if basis!="100g" or any(values[k] is None for k in FIELDS):
+            st.caption(tr("A partial nutrition report is available. The optional demonstration score requires the original four components per 100 g; missing fields are not estimated.","பகுதி ஊட்டச்சத்து அறிக்கை கிடைக்கும். மாதிரி மதிப்பெண்ணுக்கு 100 கிராமுக்கான அசல் நான்கு கூறுகள் தேவை; விடுபட்டவை ஊகிக்கப்படாது."))
 
-st.subheader(tr("4. Explainable demonstration result","4. விளக்கமான மாதிரி முடிவு"))
-analysis=st.session_state.get("analysis")
-if verified and analysis==(signature,profile):
-    total,subs,weights=score(values,profile)
-    a,b=st.columns([1,2])
-    with a:
-        with st.container(border=True):
-            st.metric(tr("Illustrative score","மாதிரி மதிப்பெண்"),f"{total} / 100")
-            st.progress(total)
-            st.caption(profile_labels[profile])
-            st.caption(tr("Higher = higher fictional weighted index. Not a recommendation to eat or avoid a product.","அதிக மதிப்பு = கற்பனை எடையிட்ட குறியீட்டின் அதிக மதிப்பு. உணவை உண்ண அல்லது தவிர்க்கும் பரிந்துரை அல்ல."))
-    with b:
-        with st.container(border=True):
-            st.markdown("**"+tr("Component score and weight","கூறு மதிப்பெண் மற்றும் எடை")+"**")
-            for k in FIELDS:
-                st.write(f"{labels[k]} · {subs[k]:.1f}/100 · ×{weights[k]}")
-                st.progress(int(subs[k]))
-    with st.expander(tr("How the score is calculated","மதிப்பெண் கணக்கிடும் முறை"),expanded=True):
-        st.write(tr("The four component scores use invented normalization scales, capped at 0–100. The selected fictional profile changes the weights. The scales are not dietary limits, medical thresholds, or regulatory standards.","நான்கு கூறுகளுக்கான கற்பனை அளவுகோல்கள் 0–100 வரை வரையறுக்கப்படுகின்றன. தேர்ந்தெடுத்த கற்பனை சுயவிவரம் எடைகளை மாற்றுகிறது. இவை உணவு வரம்புகளோ மருத்துவ அளவுகளோ ஒழுங்குமுறைத் தரங்களோ அல்ல."))
-        st.code("Sugar: 100 × (1 − min(sugar_g / 40, 1))\nSat. fat: 100 × (1 − min(sat_fat_g / 20, 1))\nSodium: 100 × (1 − min(sodium_mg / 1000, 1))\nFibre: 100 × min(fibre_g / 10, 1)\nTotal = round(sum(component × weight) / sum(weights))")
-    st.markdown("**"+tr("Suggested next steps","அடுத்த படிகள்")+"**")
-    st.write(tr("• Compare two products using the same per-100-g basis.\n• Review the original label, including serving size and allergen warnings.\n• Ask a qualified healthcare professional about individual dietary requirements.","• ஒரே 100 கிராம் அடிப்படையில் இரண்டு பொருட்களை ஒப்பிடுங்கள்.\n• பரிமாறல் அளவு மற்றும் ஒவ்வாமை எச்சரிக்கைகள் உட்பட அசல் லேபிளைப் பாருங்கள்.\n• தனிப்பட்ட உணவுத் தேவைகளுக்கு தகுதியான மருத்துவ நிபுணரிடம் ஆலோசிக்கவும்."))
+    st.subheader(tr("3. Ingredient keyword checks","3. பொருட்களின் சொல் சரிபார்ப்பு"))
+    names={"wheat":tr("Wheat","கோதுமை"),"milk":tr("Milk-related word","பால் தொடர்பான சொல்"),"soy":tr("Soy","சோயா"),"nuts":tr("Nut-related word","கொட்டை தொடர்பான சொல்"),"egg":tr("Egg","முட்டை"),"sugar":tr("Sugar-related word","சர்க்கரை தொடர்பான சொல்")}
+    flags=ingredient_flags(text)
+    if text.strip():
+        if flags: st.write(" · ".join(names[k] for k in flags))
+        else: st.write(tr("No tracked keyword detected.","கண்காணிக்கப்பட்ட சொல் கிடைக்கவில்லை."))
+        st.caption(tr("Literal matches anywhere on the label, including warnings. OCR may miss words. This is not allergen detection or proof of safety; check the original package.","எச்சரிக்கைகள் உட்பட லேபிளில் உள்ள சொற்களின் நேரடி பொருத்தங்கள். OCR சில சொற்களைத் தவறவிடலாம். இது ஒவ்வாமை கண்டறிதல் அல்லது பாதுகாப்புக்கான ஆதாரம் அல்ல; அசல் பொட்டலத்தைச் சரிபார்க்கவும்."))
+    else: st.caption(tr("Add label text to check common ingredient keywords.","பொதுவான பொருட்களின் சொற்களைச் சரிபார்க்க லேபிள் உரையைச் சேர்க்கவும்."))
+    
+    st.subheader(tr("4. Explainable demonstration result","4. விளக்கமான மாதிரி முடிவு"))
+    analysis=st.session_state.get("analysis")
+    confirmed=verified and analysis==(signature,profile)
+    if confirmed:
+        st.markdown("**"+tr("Nutrition facts","ஊட்டச்சத்து விவரங்கள்")+" — "+basis_names[basis]+"**")
+        report=[]
+        for k,(_,unit,_) in DISPLAY_FIELDS.items():
+            value=values[k]; note=tr("Verified label / entry","சரிபார்த்த லேபிள் / உள்ளீடு")
+            if value is None and k=="energy_kj" and values["energy_kcal"] is not None:
+                value=values["energy_kcal"]*4.184
+                note=tr("Converted from kcal","kcal இலிருந்து மாற்றப்பட்டது")
+            elif value is None and k=="energy_kcal" and values["energy_kj"] is not None:
+                value=values["energy_kj"]/4.184
+                note=tr("Converted from kJ","kJ இலிருந்து மாற்றப்பட்டது")
+            report.append({tr("Nutrient","ஊட்டச்சத்து"):labels[k],tr("Quantity","அளவு"):f"{value:,.2f} {unit}" if value is not None else tr("Not available","கிடைக்கவில்லை"),tr("Source","ஆதாரம்"):note if value is not None else tr("Not reported","குறிப்பிடப்படவில்லை")})
+        st.dataframe(report,hide_index=True,width="stretch")
+        st.caption(tr("Energy in kcal and kJ describes the same quantity, not two separate nutrients.","kcal மற்றும் kJ இரண்டும் ஒரே ஆற்றலைக் குறிக்கும்; வேறு ஊட்டச்சத்துகள் அல்ல."))
+        if basis=="100g" and any(values[k] is not None and values[k]>100 for k in DISPLAY_FIELDS if DISPLAY_FIELDS[k][1]=="g"):
+            st.warning(tr("A nutrient exceeds 100 g per 100 g. Check the label or selected column.","100 கிராமுக்கு ஒரு ஊட்டச்சத்து 100 கிராமை விட அதிகமாக உள்ளது. லேபிளைச் சரிபார்க்கவும்."))
+        if values["total_fat"] is not None and values["sat_fat"] is not None and values["sat_fat"]>values["total_fat"]:
+            st.warning(tr("Saturated fat exceeds total fat. Verify the label entries.","நிறைவுற்ற கொழுப்பு மொத்த கொழுப்பை விட அதிகமாக உள்ளது. மதிப்புகளைச் சரிபார்க்கவும்."))
+    score_ready=confirmed and basis=="100g" and all(values[k] is not None and values[k]<=(100000 if k=="sodium" else 100) for k in FIELDS)
+    if score_ready:
+        total,subs,weights=score(values,profile)
+        a,b=st.columns([1,2])
+        with a:
+            with st.container(border=True):
+                color,background,band,en,ta=score_band(total)
+                st.markdown(f"""<div style="background:{background};border:2px solid {color};border-radius:16px;padding:18px;color:{color}">
+                <div style="font-weight:600;font-size:1rem">{tr("Illustrative score","மாதிரி மதிப்பெண்")}</div>
+                <div style="font-size:2.8rem;font-weight:800;line-height:1.2">{total}<span style="font-size:1.15rem;font-weight:600"> / 100</span></div>
+                <div style="height:10px;background:#d1d5db;border-radius:10px;overflow:hidden;margin:12px 0">
+                <div role="progressbar" aria-valuenow="{total}" aria-valuemin="0" aria-valuemax="100" style="width:{total}%;height:100%;background:{color}"></div></div>
+                <div style="font-weight:700">{tr(en,ta)} · {band}</div>
+                </div>""",unsafe_allow_html=True)
+                st.markdown(f"""<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;font-size:0.9rem;font-weight:600">
+                <span style="color:#B91C1C;background:#FDE8E8;padding:3px 9px;border-radius:7px">0–50</span>
+                <span style="color:#9A6700;background:#FFF2BF;padding:3px 9px;border-radius:7px">51–75</span>
+                <span style="color:#137A42;background:#E1F5E8;padding:3px 9px;border-radius:7px">76–100</span></div>""",unsafe_allow_html=True)
+                st.caption(tr("Colour bands are display categories only, not validated health or safety thresholds.","வண்ணப் பிரிவுகள் காட்சி வகைகள் மட்டுமே; சரிபார்க்கப்பட்ட உடல்நலம் அல்லது பாதுகாப்பு வரம்புகள் அல்ல."))
+                st.caption(profile_labels[profile])
+                st.caption(tr("Higher = higher fictional weighted index. Not a recommendation to eat or avoid a product.","அதிக மதிப்பு = கற்பனை எடையிட்ட குறியீட்டின் அதிக மதிப்பு. உணவை உண்ண அல்லது தவிர்க்கும் பரிந்துரை அல்ல."))
+        with b:
+            with st.container(border=True):
+                st.markdown("**"+tr("Component score and weight","கூறு மதிப்பெண் மற்றும் எடை")+"**")
+                for k in FIELDS:
+                    st.write(f"{labels[k]} · {subs[k]:.1f}/100 · ×{weights[k]}")
+                    st.progress(int(subs[k]))
+        with st.expander(tr("How the score is calculated","மதிப்பெண் கணக்கிடும் முறை"),expanded=True):
+            st.write(tr("The four component scores use invented normalization scales, capped at 0–100. The selected fictional profile changes the weights. The scales are not dietary limits, medical thresholds, or regulatory standards.","நான்கு கூறுகளுக்கான கற்பனை அளவுகோல்கள் 0–100 வரை வரையறுக்கப்படுகின்றன. தேர்ந்தெடுத்த கற்பனை சுயவிவரம் எடைகளை மாற்றுகிறது. இவை உணவு வரம்புகளோ மருத்துவ அளவுகளோ ஒழுங்குமுறைத் தரங்களோ அல்ல."))
+            st.code("Sugar: 100 × (1 − min(sugar_g / 40, 1))\nSat. fat: 100 × (1 − min(sat_fat_g / 20, 1))\nSodium: 100 × (1 − min(sodium_mg / 1000, 1))\nFibre: 100 × min(fibre_g / 10, 1)\nTotal = round(sum(component × weight) / sum(weights))")
+        st.markdown("**"+tr("Suggested next steps","அடுத்த படிகள்")+"**")
+        st.write(tr("• Compare two products using the same per-100-g basis.\n• Review the original label, including serving size and allergen warnings.\n• Ask a qualified healthcare professional about individual dietary requirements.","• ஒரே 100 கிராம் அடிப்படையில் இரண்டு பொருட்களை ஒப்பிடுங்கள்.\n• பரிமாறல் அளவு மற்றும் ஒவ்வாமை எச்சரிக்கைகள் உட்பட அசல் லேபிளைப் பாருங்கள்.\n• தனிப்பட்ட உணவுத் தேவைகளுக்கு தகுதியான மருத்துவ நிபுணரிடம் ஆலோசிக்கவும்."))
+    elif confirmed:
+        st.info(tr("Nutrition report completed. Demonstration score not available for this basis or incomplete/inconsistent four-component data.","ஊட்டச்சத்து அறிக்கை முடிந்தது. இந்த அளவு அடிப்படையில் அல்லது முழுமையற்ற நான்கு கூறுகளுக்கு மாதிரி மதிப்பெண் கிடைக்காது."))
+    else:
+        st.info(tr("Verify the label data and select Analyse to generate the nutrition report.","ஊட்டச்சத்து அறிக்கையை உருவாக்க தரவைச் சரிபார்த்து பகுப்பாய்வு செய்யுங்கள்."))
+
+
 else:
-    st.info(tr("Verify the label data and select Analyse to generate a result for the current profile.","தற்போதைய சுயவிவரத்துக்கான முடிவைப் பெற தரவைச் சரிபார்த்து பகுப்பாய்வு செய்யுங்கள்."))
+    st.subheader(tr("3. Ingredient analysis","3. பொருட்கள் பகுப்பாய்வு"))
+    # Separate likely ingredient text from warnings and other label content.
+    def ingredient_report(raw):
+        heading=re.search(r"\b(?:ingredients?|dients?)\s*[:\-]|பொருட்கள்\s*:",raw,re.I)
+        source=raw[heading.end():] if heading else raw
+        # Label warnings, manufacturing details and nutrition facts are not ingredients.
+        stop=re.search(r"(?im)^.*?(?:allergen|zen information|manufactur|factured|shared equipment|(?:may|also) contain|storage conditions|rage conditions|packaging|registration|nutrition facts|ஒவ்வாமை|சேமிப்பு).*?$",source)
+        # A heading on the SAME line as a warning should only truncate at that warning.
+        boundary=stop.start() if stop else len(source)
+        if stop:
+            inline=re.search(r"(?i)\b(?:allergen information|allergen advice|may contain|manufactured on|storage conditions|nutrition facts)\b",source[stop.start():stop.end()])
+            if inline and source[stop.start():stop.start()+inline.start()].strip().endswith("."):
+                boundary=stop.start()+inline.start()
+        ingredients=source[:boundary]
+        # Match longer phrases first to prevent duplicate matches (e.g., milk solids / milk).
+        rules=[
+            (r"\bmilk\s+solids?\b|பால்\s+திடப்பொருட்கள்","Milk solids","பால் திடப்பொருட்கள்","Dairy ingredient","பால் சார்ந்த பொருள்"),
+            (r"\bcocoa\s+butter\b|கோகோ\s+வெண்ணெய்","Cocoa butter","கோகோ வெண்ணெய்","Cocoa-derived fat","கோகோவிலிருந்து பெறப்படும் கொழுப்பு"),
+            (r"\bcocoa\s+solids?\b|கோகோ\s+திடப்பொருட்கள்","Cocoa solids","கோகோ திடப்பொருட்கள்","Cocoa component","கோகோ மூலப்பொருள்"),
+            (r"\b(?:sugar|sucrose)\b|சர்க்கரை","Sugar","சர்க்கரை","Sweetening ingredient","இனிப்பு சேர்க்கும் பொருள்"),
+            (r"\b(?:wheat\s+flour)\b|கோதுமை\s+மாவு","Wheat flour","கோதுமை மாவு","Grain-based ingredient","தானிய மூலப்பொருள்"),
+            (r"\b(?:palm\s+oil)\b|பாமாயில்","Palm oil","பாமாயில்","Oil / fat ingredient","எண்ணெய் / கொழுப்பு"),
+            (r"\b(?:cocoa\s+powder)\b|கோகோ\s+தூள்","Cocoa powder","கோகோ தூள்","Cocoa ingredient","கோகோ மூலப்பொருள்"),
+            (r"\b(?:rolled\s+oats|oat\s+flakes|oats)\b|ஓட்ஸ்","Oats","ஓட்ஸ்","Grain ingredient","தானிய மூலப்பொருள்"),
+            (r"\b(?:salt)\b|உப்பு","Salt","உப்பு","Seasoning","சுவை சேர்க்கும் பொருள்"),
+            (r"\b(?:ethyl\s+vanillin)\b|எத்தில்\s+வனிலின்","Ethyl vanillin","எத்தில் வனிலின்","Flavouring substance","மணமூட்டும் சேர்க்கை"),
+        ]
+        # Common packaged-food ingredients across categories, not product brands.
+        rules.extend([
+            (r"\b(?:maida|refined wheat flour|all purpose flour)\b|மைதா","Refined flour","மைதா","Flour ingredient","மாவுப் பொருள்"),
+            (r"\b(?:rice flour|rice)\b|அரிசி","Rice / rice flour","அரிசி / அரிசி மாவு","Grain ingredient","தானியப் பொருள்"),
+            (r"\b(?:corn flour|corn starch|maize starch|cornstarch)\b|சோள மாவு","Corn flour / starch","சோள மாவு","Starch ingredient","மாவுச்சத்து"),
+            (r"\b(?:potatoes|potato)\b|உருளைக்கிழங்கு","Potato","உருளைக்கிழங்கு","Vegetable ingredient","காய்கறிப் பொருள்"),
+            (r"\b(?:water)\b|தண்ணீர்","Water","தண்ணீர்","Liquid ingredient","திரவப் பொருள்"),
+            (r"\b(?:sunflower oil|soybean oil|vegetable oil|canola oil|groundnut oil|rice bran oil)\b|தாவர எண்ணெய்","Listed vegetable oil","தாவர எண்ணெய்","Oil ingredient","எண்ணெய்ப் பொருள்"),
+            (r"\b(?:glucose syrup|fructose syrup|invert sugar syrup|corn syrup)\b","Sugar syrup","சர்க்கரை பாகு","Sweetening ingredient","இனிப்பு சேர்க்கும் பொருள்"),
+            (r"\b(?:jaggery|honey)\b|வெல்லம்|தேன்","Jaggery / honey","வெல்லம் / தேன்","Sweetening ingredient","இனிப்பு சேர்க்கும் பொருள்"),
+            (r"\b(?:milk powder|skimmed milk powder|whole milk powder)\b|பால் தூள்","Milk powder","பால் தூள்","Dairy ingredient","பால் சார்ந்த பொருள்"),
+            (r"\b(?:whey|casein|caseinate)\b","Whey / casein term","பால் புரதம் தொடர்பான சொல்","Milk-derived ingredient","பால் சார்ந்த பொருள்"),
+            (r"\b(?:yogurt|yoghurt|curd)\b|தயிர்","Yogurt / curd","தயிர்","Dairy ingredient","பால் சார்ந்த பொருள்"),
+            (r"\b(?:soy protein|soya protein|soy flour|soya flour)\b|சோயா","Soy ingredient","சோயா","Legume ingredient","பருப்பு வகை"),
+            (r"\b(?:peanuts?|almonds?|cashews?|hazelnuts?|walnuts?)\b|வேர்க்கடலை|முந்திரி|பாதாம்","Nut / peanut term","கொட்டை / வேர்க்கடலை","Ingredient to check against allergen declaration","ஒவ்வாமை அறிவிப்பில் சரிபார்க்கவும்"),
+            (r"\b(?:egg powder|eggs?)\b|முட்டை","Egg ingredient","முட்டை","Egg-derived ingredient","முட்டை சார்ந்த பொருள்"),
+            (r"\b(?:chickpea flour|gram flour|besan|lentils?|chickpeas?)\b|கடலை மாவு|பருப்பு","Pulses / pulse flour","பருப்பு / பருப்பு மாவு","Legume ingredient","பருப்பு வகை"),
+            (r"\b(?:tomato paste|tomato puree|tomatoes|tomato)\b|தக்காளி","Tomato ingredient","தக்காளி","Vegetable ingredient","காய்கறிப் பொருள்"),
+            (r"\b(?:onion powder|garlic powder|spices|chilli powder|black pepper|turmeric)\b|மசாலா|மஞ்சள்","Spice / seasoning term","மசாலா / சுவையூட்டி","Flavour ingredient","சுவைப் பொருள்"),
+            (r"\b(?:fruit juice|fruit pulp|fruit concentrate|fruit puree)\b|பழச்சாறு","Fruit ingredient","பழப் பொருள்","Fruit-derived ingredient","பழத்திலிருந்து பெறப்படும் பொருள்"),
+            (r"\b(?:vinegar)\b|வினிகர்","Vinegar","வினிகர்","Acidic flavour ingredient","புளிப்புச் சுவைப் பொருள்"),
+            (r"\b(?:yeast|baking powder|baking soda)\b","Leavening ingredient","மாவை உயர்த்தும் பொருள்","Used in raising dough or batter","மாவு அல்லது கலவை உயர உதவும் பொருள்"),
+            (r"\b(?:flavouring|flavoring|added flavour|added flavor)\b","Declared flavouring","அறிவிக்கப்பட்ட மணமூட்டி","Flavour category stated on label","லேபிளில் குறிப்பிடப்பட்ட மணமூட்டி"),
+            (r"\b(?:preservatives?|stabilisers?|stabilizers?|thickeners?|acidity regulators?|colourings?|colorings?|antioxidants?)\b","Declared additive category","அறிவிக்கப்பட்ட சேர்க்கை வகை","Check exact type and code on label","சரியான வகை மற்றும் குறியீட்டைச் சரிபார்க்கவும்"),
+        ])
+        rows=[]
+        matched=[]
+        for pattern,en,ta,role_en,role_ta in rules:
+            m=re.search(pattern,ingredients,re.I)
+            if m and not (en=="Declared flavouring" and re.search(r"ethyl\s+vanillin",ingredients,re.I)):
+                tail=ingredients[m.end():]
+                pct=re.match(r"\s*\(\s*(\d+(?:\.\d+)?\s*%)[* ]*\)",tail)
+                rows.append((m.start(),tr(en,ta),tr(role_en,role_ta),m.group(0)+(f" ({pct.group(1)})" if pct else "")))
+                matched.append(m.group(0))
+        # Recognize codes ONLY in a clearly labelled emulsifier, INS or E-number context.
+        code_contexts=[]
+        for m in re.finditer(r"(?i)(?:emulsifiers?|preservatives?|stabili[sz]ers?|thickeners?|acidity regulators?|colou?rs?|antioxidants?)\s*\(([^)]{1,100})\)|\bINS\s*[:\-]?\s*(\d{3,4})|\bE\s*-?\s*(\d{3,4})\b",ingredients):
+            code_contexts.append((m.start(),next(g for g in m.groups() if g is not None)))
+        codes={}
+        for pos,chunk in code_contexts:
+            for code in re.findall(r"\b\d{3,4}\b",chunk): codes.setdefault(code,pos)
+        additives={"442":("Ammonium salts of phosphatidic acid","பாஸ்பாடிடிக் அமிலத்தின் அமோனியம் உப்புகள்"),"476":("Polyglycerol esters of interesterified ricinoleic acid (PGPR)","பாலிகிளிசரால் ரிசினோலெயிக் அமில எஸ்டர்கள் (PGPR)")}
+        for code,pos in codes.items():
+            if code in additives:
+                en,ta=additives[code]
+                rows.append((pos,f"INS {code} · {tr(en,ta)}",tr("Emulsifier","கலப்பூக்கி"),code))
+            else:
+                rows.append((pos,f"INS / code {code}",tr("Unknown code — verify on label","தெரியாத குறியீடு — லேபிளில் சரிபார்க்கவும்"),code))
+        rows.sort(key=lambda x:x[0])
+        # Context snippets rather than inference of confirmed allergies.
+        warnings=[]
+        for line in raw.splitlines():
+            if re.search(r"(?i)allergen|zen information|may contain|equipment|factured|also processes|\b(?:milk|whey|casein|nuts?|peanuts?|almonds?|cashews?|wheat|soy|soya|eggs?|sesame|fish|shellfish)\b|ஒவ்வாமை|பால்|கோதுமை|சோயா|முட்டை|வேர்க்கடலை",line):
+                if line.strip(): warnings.append(line.strip())
+        # Open-ended inventory: keep every comma/semicolon-separated label entry.
+        # Preserve commas inside parentheses (e.g., additive code groups).
+        items=[]; token=[]; depth=0
+        for char in ingredients:
+            if char in "([": depth+=1
+            elif char in ")]": depth=max(0,depth-1)
+            if char in ",;" and depth==0:
+                if "".join(token).strip(): items.append("".join(token).strip())
+                token=[]
+            else: token.append(char)
+        if "".join(token).strip(): items.append("".join(token).strip())
+        return ingredients.strip(),rows,warnings,items
+    if not text.strip():
+        st.info(tr("Upload a photo or enter ingredients above. A nutrition table is not required.","படத்தைப் பதிவேற்றவும் அல்லது பொருட்களை உள்ளிடவும். ஊட்டச்சத்து அட்டவணை தேவையில்லை."))
+    else:
+        ingredient_text,rows,warnings,items=ingredient_report(text)
+        st.caption(tr("Matches are based on editable OCR text. Verify every item on the original label; untranslated/unknown ingredients can be missed.","திருத்தக்கூடிய OCR உரையை அடிப்படையாகக் கொண்ட பொருத்தங்கள். ஒவ்வொரு பொருளையும் அசல் லேபிளில் சரிபார்க்கவும்; சில பொருட்கள் விடுபடலாம்."))
+        a,b=st.columns(2)
+        a.metric(tr("Known ingredient / additive matches","அடையாளம் காணப்பட்ட பொருட்கள்"),len(rows))
+        b.metric(tr("Allergen-related lines","சரிபார்க்க வேண்டிய எச்சரிக்கைகள்"),len(warnings))
+        if rows:
+            st.dataframe([{tr("Recognised item","அடையாளம் கண்ட பொருள்"):name,tr("Function","பயன்பாடு"):role,tr("Label evidence","லேபிள் ஆதாரம்"):evidence} for _,name,role,evidence in rows],hide_index=True,width="stretch")
+        else:
+            st.info(tr("No entries in the small built-in dictionary matched. Check the OCR and original package.","சிறிய உள்ளமைந்த அகராதியில் பொருத்தம் இல்லை. OCR உரையையும் அசல் பொட்டலத்தையும் சரிபார்க்கவும்."))
+        st.markdown("**"+tr("Full extracted ingredient inventory","முழு பொருட்கள் பட்டியல்")+"**")
+        st.caption(tr("Unfamiliar entries are retained as label text; an unmatched or partially matched entry must be reviewed, not assigned an invented function.","அறியாத பொருட்களும் லேபிள் உரையாக வைக்கப்படும்; பொருத்தமில்லாத அல்லது பகுதி பொருத்தமுள்ள உரையைச் சரிபார்க்க வேண்டும். கற்பனையான பயன்பாடு வழங்கப்படாது."))
+        for item in items:
+            st.text("• "+re.sub(r"\s+"," ",item))
+        if not items: st.info(tr("No ingredient inventory detected; correct the label text above.","பொருட்கள் பட்டியல் கண்டறியப்படவில்லை; மேலே உரையைத் திருத்தவும்."))
+        with st.expander(tr("Ingredient text to review (including unknown items)","சரிபார்க்க வேண்டிய பொருட்களின் உரை"),expanded=True):
+            st.text(ingredient_text or text)
+        st.markdown("**"+tr("Allergen and shared-equipment wording to verify","ஒவ்வாமை மற்றும் பகிரப்பட்ட உபகரண எச்சரிக்கைகள்")+"**")
+        if warnings:
+            for line in warnings: st.text(line)
+        else:
+            st.info(tr("No tracked warning wording was found. This does not establish that allergens are absent.","கண்காணிக்கப்பட்ட எச்சரிக்கை சொற்கள் கிடைக்கவில்லை. ஒவ்வாமை பொருட்கள் இல்லை என்று இதனால் உறுதி செய்ய முடியாது."))
+        st.warning(tr("This report does not establish product safety or suitability for any medical condition. Check the original ingredient and allergen declaration. No numerical health score is generated without verified nutrition quantities.","இது உணவின் பாதுகாப்பையோ மருத்துவ நிலைக்கு ஏற்றதா என்பதையோ உறுதி செய்யாது. அசல் பொருட்கள் மற்றும் ஒவ்வாமை அறிவிப்பைச் சரிபார்க்கவும். சரிபார்க்கப்பட்ட ஊட்டச்சத்து அளவுகள் இல்லாமல் மதிப்பெண் உருவாக்கப்படாது."))
+        st.caption(tr("Additive reference: FAO/WHO Codex GSFA (INS 442 and 476). Other codes are preserved for review rather than guessed. The built-in dictionary is not exhaustive.","சேர்க்கை ஆதாரம்: FAO/WHO Codex GSFA (INS 442, 476). மற்ற குறியீடுகள் சரிபார்ப்புக்காக வைக்கப்படும். அகராதி முழுமையானது அல்ல."))
+        st.markdown("[Codex GSFA](https://codex.fao.org/codex-texts/codex-online-databases/gsfa/food-additives-list/food-additive-details?additiveId=aae9e6be-249a-f111-b8dc-70a8a5613865)")
 
 st.divider()
 st.caption(tr("Prototype: local Tesseract OCR + deterministic text matching + illustrative weighted scoring. No external AI API, database, account, or medical-record form. Uploaded images are processed in app memory, not deliberately saved by the app; a public host may keep operational logs. Use synthetic or non-personal product labels only.","மாதிரி: Tesseract OCR + நேரடி சொல் பொருத்தம் + கற்பனை எடையிட்ட மதிப்பீடு. வெளிப்புற AI API, தரவுத்தளம், கணக்கு அல்லது மருத்துவப் பதிவு படிவம் இல்லை. பதிவேற்றப்பட்ட படங்கள் செயலியின் நினைவகத்தில் செயலாக்கப்படுகின்றன; செயலி அவற்றைச் சேமிப்பதில்லை. பொது ஹோஸ்டில் செயல்பாட்டுப் பதிவுகள் இருக்கலாம். கற்பனை அல்லது தனிப்பட்ட தகவல் இல்லாத லேபிள்களை மட்டும் பயன்படுத்தவும்."))
