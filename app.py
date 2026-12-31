@@ -116,9 +116,17 @@ def parse_extended_label(raw, column="auto", assume_units=False, evidence=False)
         "fiber":r"(?:total\s+)?dietary\s+fib(?:er|re)|fib(?:er|re)|நார்ச்சத்து",
     }
     raw=unicodedata.normalize("NFKC",raw).replace("–","-").replace("—","-").replace("−","-")
-    # Split semicolon/pipe-separated nutrient rows only when a nutrient label follows.
+    # OCR often merges many nutrient entries into one sentence. Split at a
+    # delimiter ONLY when another nutrient name follows; preserve 55,3 and 1,200.
     all_names="|".join(f"(?:{aliases.get(k, name)})" for k,(name,_,_) in DISPLAY_FIELDS.items())
-    raw=re.sub(rf"[;|]\s*(?=(?:{all_names})(?=\s|[:(=\-\d]|$))","\n",raw,flags=re.I)
+    # Added sugars / trans fat etc. are distinct from total sugars / total fat.
+    # Split them too so their values cannot contaminate the preceding nutrient.
+    auxiliary=r"(?:added\s+sugars?|trans\s+fats?|monounsaturated\s+fats?|polyunsaturated\s+fats?|salt|potassium|calcium|iron|vitamins?(?:\s+[A-Z0-9]+)?|moisture|ash)"
+    next_label=rf"(?:{all_names}|{auxiliary})(?=\s|[:(=\-.,\d]|$)"
+    raw=re.sub(rf"[,;|]\s*(?={next_label})","\n",raw,flags=re.I)
+    # Also split a new nutrient label after an explicit unit or percent, even
+    # if OCR omitted the original comma. Do not split 'Saturated fat' itself.
+    raw=re.sub(rf"(\b(?:kcal|kj|mg|g|gm|gms|grams?)\.?|\d\s*%|[¢€])\s+(?={next_label})",r"\1\n",raw,flags=re.I)
     lines=[re.sub(r"^[\s•·*|:>\-]+","",line).strip() for line in raw.splitlines() if line.strip()]
     def note(k,source,status,quantity=""):
         details[k].append((source,status,quantity))
@@ -151,8 +159,17 @@ def parse_extended_label(raw, column="auto", assume_units=False, evidence=False)
             # A less-than or range is not a measured exact value.
             if re.search(r"[<>≤≥]|\bless than\b|\btrace\b",tail,re.I) or re.search(rf"{number}\s*[-–]\s*{number}",tail):
                 note(key,source,"qualifier"); continue
+            # A glyph such as ¢ sometimes replaces 'g' during OCR. Retain it
+            # in source evidence; treat it as an uncertain unit, never a verified one.
+            ocr_unit_glyph=bool(re.search(r"(?<=\d)\s*[¢€](?=\s*[,;|]?$)",tail))
+            if ocr_unit_glyph:
+                if target!="g" or not assume_units:
+                    suspected=re.search(number,tail)
+                    note(key,source,"unit_missing",suspected.group(0) if suspected else "")
+                    continue
+                tail=re.sub(r"[¢€](?=\s*[,;|]?$)","",tail)
             # Remove explicit daily-value percentages, never an unidentified numeric column.
-            tail=re.sub(rf"{number}\s*%\s*(?:DV|RDA)?","",tail,flags=re.I).strip()
+            tail=re.sub(rf"{number}\s*%\s*(?:DV|RDA)?","",tail,flags=re.I).strip().rstrip(",;|")
             token_pattern=rf"({number})\s*({unit})?(?=\s|[,;|/()\[\]]|$)"
             matches=list(re.finditer(token_pattern,tail,re.I))
             if not matches:
@@ -181,7 +198,7 @@ def parse_extended_label(raw, column="auto", assume_units=False, evidence=False)
                 # with an explicitly selected later nutrition column.
                 note(key,source,"column_missing"); continue
             for n,u in pairs:
-                status="picked"
+                status="assumed_unit" if ocr_unit_glyph else "picked"
                 if not u:
                     if energy and re.match(r"(?i)^calories?\b",line):
                         u="kcal"
